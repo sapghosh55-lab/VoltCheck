@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gzip
 import json
 import logging
 import sys
@@ -33,6 +34,7 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_ARTIFACTS_DIR: Final[Path] = Path(__file__).resolve().parent / "artifacts"
 DEFAULT_BUNDLE_PATH: Final[Path] = DEFAULT_ARTIFACTS_DIR / "soh_model.joblib"
+DEFAULT_PORTABLE_PATH: Final[Path] = DEFAULT_ARTIFACTS_DIR / "soh_portable_model.json.gz"
 DEFAULT_METRICS_PATH: Final[Path] = DEFAULT_ARTIFACTS_DIR / "metrics.json"
 
 RANDOM_STATE: Final[int] = 42
@@ -180,6 +182,16 @@ def train_soh_pipeline(
     }
     joblib.dump(bundle, bundle_path, compress=3)
 
+    portable_path = target_artifacts_dir / "soh_portable_model.json.gz"
+    _export_portable_json_model(
+        point_model=point_model,
+        quantile_low_model=quantile_low_model,
+        quantile_high_model=quantile_high_model,
+        cqr_margin=cqr_margin,
+        model_version=bundle["model_version"],
+        output_path=portable_path,
+    )
+
     metrics_payload = {
         "model_type": "LightGBM",
         "n_samples": int(len(df)),
@@ -289,6 +301,94 @@ def _flatten_lgb_tree(node: dict[str, Any], out: list[list[float | int] | float]
         right_idx,
     ]
     return idx
+
+
+def _flatten_portable_tree(
+    node: dict[str, Any],
+    out: list[list[float | int]],
+    *,
+    include_expected: bool,
+) -> tuple[int, float, float]:
+    """
+    Flatten a LightGBM tree dict into compact indexed lists.
+
+    Leaf nodes are `[leaf_value]`. Split nodes are `[feat_idx, thresh, l_idx, r_idx]`
+    or `[feat_idx, thresh, l_idx, r_idx, expected_node_value]` when `include_expected=True`.
+    """
+    idx = len(out)
+    if "leaf_value" in node:
+        val = float(node["leaf_value"])
+        cnt = float(node.get("leaf_count", 1.0))
+        out.append([round(val, 7)])
+        return idx, val * cnt, cnt
+
+    out.append([])
+    left_idx, l_sum, l_cnt = _flatten_portable_tree(
+        node["left_child"], out, include_expected=include_expected
+    )
+    right_idx, r_sum, r_cnt = _flatten_portable_tree(
+        node["right_child"], out, include_expected=include_expected
+    )
+    tot_cnt = l_cnt + r_cnt
+    tot_sum = l_sum + r_sum
+    if include_expected:
+        exp_val = tot_sum / tot_cnt if tot_cnt > 0.0 else 0.0
+        out[idx] = [
+            int(node["split_feature"]),
+            round(float(node["threshold"]), 7),
+            left_idx,
+            right_idx,
+            round(exp_val, 7),
+        ]
+    else:
+        out[idx] = [
+            int(node["split_feature"]),
+            round(float(node["threshold"]), 7),
+            left_idx,
+            right_idx,
+        ]
+    return idx, tot_sum, tot_cnt
+
+
+def _dump_portable_booster(booster: Any, *, include_expected: bool) -> list[list[list[float | int]]]:
+    dump = booster.dump_model()
+    trees: list[list[list[float | int]]] = []
+    for tree in dump["tree_info"]:
+        nodes: list[list[float | int]] = []
+        _flatten_portable_tree(tree["tree_structure"], nodes, include_expected=include_expected)
+        trees.append(nodes)
+    return trees
+
+
+def _export_portable_json_model(
+    *,
+    point_model: LGBMRegressor,
+    quantile_low_model: LGBMRegressor,
+    quantile_high_model: LGBMRegressor,
+    cqr_margin: float,
+    model_version: str,
+    output_path: Path,
+) -> None:
+    """Export a zero-pickle, cross-platform gzipped JSON tree bundle for serverless inference."""
+    payload = {
+        "model_version": model_version,
+        "feature_names": list(FEATURE_COLUMNS),
+        "cqr_margin": round(float(cqr_margin), 4),
+        "point_trees": _dump_portable_booster(point_model.booster_, include_expected=True),
+        "quantile_low_trees": _dump_portable_booster(
+            quantile_low_model.booster_, include_expected=False
+        ),
+        "quantile_high_trees": _dump_portable_booster(
+            quantile_high_model.booster_, include_expected=False
+        ),
+    }
+    encoded = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+    output_path.write_bytes(gzip.compress(encoded, compresslevel=9))
+    logger.info(
+        "Exported portable JSON model (%.1f KB gz) -> %s",
+        output_path.stat().st_size / 1024.0,
+        output_path,
+    )
 
 
 def _export_edge_ts_model(

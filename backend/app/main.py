@@ -29,13 +29,18 @@ logger = logging.getLogger("app.api")
 
 @asynccontextmanager
 async def lifespan(_: FastAPI) -> AsyncIterator[None]:
-    """Preload trained LightGBM + SHAP artifacts once at application startup."""
-    predictor = get_predictor()
-    logger.info(
-        "Loaded ML predictor artifacts (version=%s, path=%s)",
-        predictor.model_version,
-        predictor.artifact_path,
-    )
+    """Preload trained LightGBM + SHAP (or portable JSON) artifacts once at startup."""
+    try:
+        predictor = get_predictor()
+        logger.info(
+            "Loaded ML predictor artifacts (version=%s, mode=%s, path=%s)",
+            predictor.model_version,
+            predictor.backend_mode,
+            predictor.artifact_path,
+        )
+    except Exception:
+        logger.exception("Failed to initialize ML predictor during lifespan startup")
+        raise
     yield
 
 

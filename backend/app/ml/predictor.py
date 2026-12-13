@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 from functools import lru_cache
+import gzip
+import json
+import logging
 from pathlib import Path
 from typing import Any, Final
 
-import joblib
 import numpy as np
+
+logger = logging.getLogger(__name__)
 
 from app.core.config import get_settings
 from app.core.valuation import (
@@ -45,50 +49,158 @@ OPTIMAL_CHARGE_LIMIT_PCT: Final[float] = 80.0
 TOP_SHAP_DRIVERS: Final[int] = 5
 
 
-class BatteryHealthPredictor:
-    """Inference engine loading serialized LightGBM models and SHAP TreeExplainer."""
+class _PortableBooster:
+    """Zero-dependency tree ensemble evaluator compatible with LightGBM dumped trees."""
 
-    def __init__(self, artifact_path: str | Path | None = None) -> None:
+    def __init__(self, trees: list[list[list[float | int]]]) -> None:
+        self.trees = trees
+
+    def predict_row(self, row: list[float]) -> float:
+        total = 0.0
+        for nodes in self.trees:
+            idx = 0
+            while True:
+                node = nodes[idx]
+                if len(node) == 1:
+                    total += float(node[0])
+                    break
+                idx = int(node[2]) if row[int(node[0])] <= float(node[1]) else int(node[3])
+        return total
+
+    def predict(self, X_np: np.ndarray) -> np.ndarray:
+        rows = X_np.tolist()
+        return np.array([self.predict_row(row) for row in rows], dtype=np.float64)
+
+
+class _PortableExplainer:
+    """Fast tree-path feature attribution matching LightGBM tree expected values."""
+
+    def __init__(self, trees: list[list[list[float | int]]], n_features: int) -> None:
+        self.trees = trees
+        self.n_features = n_features
+
+    def shap_values(self, X_np: np.ndarray) -> np.ndarray:
+        row = X_np[0].tolist()
+        phi = [0.0] * self.n_features
+        for nodes in self.trees:
+            node = nodes[0]
+            if len(node) == 1:
+                continue
+            prev_exp = float(node[4])
+            while True:
+                feat = int(node[0])
+                thresh = float(node[1])
+                nxt_idx = int(node[2]) if row[feat] <= thresh else int(node[3])
+                nxt = nodes[nxt_idx]
+                if len(nxt) == 1:
+                    phi[feat] += float(nxt[0]) - prev_exp
+                    break
+                nxt_exp = float(nxt[4])
+                phi[feat] += nxt_exp - prev_exp
+                prev_exp = nxt_exp
+                node = nxt
+        return np.array([phi], dtype=np.float64)
+
+
+class BatteryHealthPredictor:
+    """Inference engine loading LightGBM + SHAP or portable JSON tree artifacts."""
+
+    def __init__(
+        self,
+        artifact_path: str | Path | None = None,
+        *,
+        prefer_portable: bool = False,
+    ) -> None:
         settings = get_settings()
-        default_path = Path(__file__).resolve().parent / "artifacts" / "soh_model.joblib"
+        artifacts_dir = Path(__file__).resolve().parent / "artifacts"
+        default_path = artifacts_dir / "soh_model.joblib"
         resolved = Path(artifact_path) if artifact_path else Path(settings.model_artifact_path)
         if not resolved.is_absolute():
             backend_root = Path(__file__).resolve().parents[2]
             candidate = backend_root / resolved
             resolved = candidate if candidate.exists() else default_path
 
-        self.artifact_path = resolved
-        self._bundle: dict[str, Any] = self._load_bundle(self.artifact_path)
-        self.model_version: str = str(self._bundle.get("model_version", "1.0.0"))
-        self.feature_names: list[str] = list(self._bundle["feature_names"])
-        self.point_model = self._bundle["point_model"]
-        self.quantile_low_model = self._bundle["quantile_low_model"]
-        self.quantile_high_model = self._bundle["quantile_high_model"]
-        self.point_booster = self.point_model.booster_
-        self.quantile_low_booster = self.quantile_low_model.booster_
-        self.quantile_high_booster = self.quantile_high_model.booster_
-        self.explainer = self._bundle["explainer"]
-        self.cqr_margin: float = float(self._bundle.get("cqr_margin", 0.0))
+        portable_path = resolved if resolved.suffix == ".gz" else resolved.parent / "soh_portable_model.json.gz"
+        if not portable_path.exists():
+            portable_path = artifacts_dir / "soh_portable_model.json.gz"
 
-    @staticmethod
-    def _load_bundle(path: Path) -> dict[str, Any]:
-        if not path.exists():
+        bundle: dict[str, Any] | None = None
+        if not prefer_portable and resolved.exists() and resolved.suffix != ".gz":
+            bundle = self._try_load_joblib_bundle(resolved)
+
+        if bundle is not None:
+            self.artifact_path = resolved
+            self.backend_mode = "joblib"
+            self._bundle = bundle
+            self.model_version: str = str(bundle.get("model_version", "1.0.0"))
+            self.feature_names: list[str] = list(bundle["feature_names"])
+            self.point_booster = bundle["point_model"].booster_
+            self.quantile_low_booster = bundle["quantile_low_model"].booster_
+            self.quantile_high_booster = bundle["quantile_high_model"].booster_
+            self.explainer = bundle["explainer"]
+            self.cqr_margin: float = float(bundle.get("cqr_margin", 0.0))
+        elif portable_path.exists():
+            portable = self._load_portable_bundle(portable_path)
+            self.artifact_path = portable_path
+            self.backend_mode = "portable_json"
+            self._bundle = portable
+            self.model_version = str(portable.get("model_version", "1.0.0"))
+            self.feature_names = list(portable["feature_names"])
+            self.point_booster = _PortableBooster(portable["point_trees"])
+            self.quantile_low_booster = _PortableBooster(portable["quantile_low_trees"])
+            self.quantile_high_booster = _PortableBooster(portable["quantile_high_trees"])
+            self.explainer = _PortableExplainer(portable["point_trees"], len(self.feature_names))
+            self.cqr_margin = float(portable.get("cqr_margin", 0.0))
+        else:
             raise FileNotFoundError(
-                f"Trained SoH model artifact not found at '{path}'. "
+                f"Trained SoH model artifact not found at '{resolved}' or '{portable_path}'. "
                 "Run `python -m app.ml.train` from `/backend` to generate artifacts."
             )
-        bundle = joblib.load(path)
+
+    @staticmethod
+    def _try_load_joblib_bundle(path: Path) -> dict[str, Any] | None:
+        try:
+            import joblib  # noqa: PLC0415
+
+            bundle = joblib.load(path)
+            required_keys = {
+                "feature_names",
+                "point_model",
+                "quantile_low_model",
+                "quantile_high_model",
+                "explainer",
+            }
+            missing = required_keys - set(bundle.keys())
+            if missing:
+                raise ValueError(
+                    f"Model artifact bundle at '{path}' is missing keys: {sorted(missing)}"
+                )
+            _ = bundle["point_model"].booster_
+            _ = bundle["quantile_low_model"].booster_
+            _ = bundle["quantile_high_model"].booster_
+            return bundle
+        except Exception as exc:
+            logger.warning(
+                "Could not load joblib bundle '%s' (%s); falling back to portable JSON trees.",
+                path,
+                exc,
+            )
+            return None
+
+    @staticmethod
+    def _load_portable_bundle(path: Path) -> dict[str, Any]:
+        raw = gzip.decompress(path.read_bytes()).decode("utf-8")
+        portable = json.loads(raw)
         required_keys = {
             "feature_names",
-            "point_model",
-            "quantile_low_model",
-            "quantile_high_model",
-            "explainer",
+            "point_trees",
+            "quantile_low_trees",
+            "quantile_high_trees",
         }
-        missing = required_keys - set(bundle.keys())
+        missing = required_keys - set(portable.keys())
         if missing:
-            raise ValueError(f"Model artifact bundle at '{path}' is missing keys: {sorted(missing)}")
-        return bundle
+            raise ValueError(f"Portable model at '{path}' is missing keys: {sorted(missing)}")
+        return portable
 
     def _to_array(self, feature_row: dict[str, float]) -> np.ndarray:
         return np.array([[feature_row[col] for col in self.feature_names]], dtype=np.float64)

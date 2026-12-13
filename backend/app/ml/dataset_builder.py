@@ -4,10 +4,12 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Final
+from typing import TYPE_CHECKING, Final
 
 import numpy as np
-import pandas as pd
+
+if TYPE_CHECKING:
+    import pandas as pd
 
 from app.core.presets import EV_PRESETS
 from app.schemas.battery import VehicleSpecs
@@ -107,6 +109,8 @@ def load_nasa_pcoe_calibration(
     capacity or SoH (`capacity`, `capacity_ah`, `soh`, `soh_pct`), and optional
     ambient temperature (`ambient_temperature`, `temp_c`, `temperature_c`) and `battery_id`.
     """
+    import pandas as pd
+
     target_dir = data_dir or DEFAULT_DATA_DIR
     default_profile = NasaCalibrationProfile(
         source_csv=None,
@@ -225,6 +229,8 @@ def generate_synthetic_ev_dataset(
     data_dir: Path | None = None,
 ) -> tuple[pd.DataFrame, NasaCalibrationProfile]:
     """Generate a deterministic physics-informed synthetic EV fleet dataset."""
+    import pandas as pd
+
     _, calibration = load_nasa_pcoe_calibration(data_dir=data_dir)
     rng = np.random.default_rng(random_state)
 

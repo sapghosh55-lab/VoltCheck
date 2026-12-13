@@ -70,6 +70,14 @@ def test_predictor_shap_and_5yr_forecast_habits() -> None:
     for pt in res.degradation_forecast_5yr:
         assert pt.optimal_habit_soh >= pt.current_habit_soh
 
+    portable = BatteryHealthPredictor(prefer_portable=True)
+    assert portable.backend_mode == "portable_json"
+    portable_res = portable.predict(harsh_request)
+    assert abs(portable_res.predicted_soh_pct - res.predicted_soh_pct) <= 0.01
+    assert portable_res.soh_confidence_interval == res.soh_confidence_interval
+    assert len(portable_res.shap_drivers) == 5
+    assert len(portable_res.degradation_forecast_5yr) == 5
+
 
 def test_valuation_range_and_verdict_tiers() -> None:
     specs = EV_PRESETS["mg_zs_ev"]
