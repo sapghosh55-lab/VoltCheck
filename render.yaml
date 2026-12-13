@@ -1,0 +1,17 @@
+services:
+  - type: web
+    name: ev-battery-estimator-api
+    runtime: python
+    plan: free
+    buildCommand: pip install -r backend/requirements.txt && python backend/app/ml/train.py
+    startCommand: cd backend && uvicorn app.main:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /health
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.11.11
+      - key: APP_ENV
+        value: production
+      - key: CORS_ORIGINS
+        sync: false
+      - key: MODEL_ARTIFACT_PATH
+        value: app/ml/artifacts/soh_model.joblib

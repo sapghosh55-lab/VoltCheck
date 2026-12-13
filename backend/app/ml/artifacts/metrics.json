@@ -1,0 +1,65 @@
+{
+  "model_type": "LightGBM",
+  "n_samples": 15000,
+  "n_folds": 5,
+  "features": [
+    "vehicle_age_years",
+    "odometer_km",
+    "dc_fast_charge_pct",
+    "avg_charge_limit_pct",
+    "avg_ambient_temp_c",
+    "climate_severity",
+    "is_lfp_chemistry",
+    "nominal_pack_kwh",
+    "efficiency_kwh_per_100km"
+  ],
+  "cv_metrics": {
+    "mae": 0.742,
+    "rmse": 0.9435,
+    "r2": 0.9691
+  },
+  "prediction_interval_80pct": {
+    "raw_coverage": 0.7088,
+    "calibrated_coverage": 0.8,
+    "cqr_margin_pct": 0.2236
+  },
+  "fold_metrics": [
+    {
+      "fold": 1,
+      "mae": 0.7293,
+      "rmse": 0.9359,
+      "r2": 0.9697
+    },
+    {
+      "fold": 2,
+      "mae": 0.7286,
+      "rmse": 0.913,
+      "r2": 0.9688
+    },
+    {
+      "fold": 3,
+      "mae": 0.7599,
+      "rmse": 0.9609,
+      "r2": 0.9691
+    },
+    {
+      "fold": 4,
+      "mae": 0.738,
+      "rmse": 0.9391,
+      "r2": 0.9695
+    },
+    {
+      "fold": 5,
+      "mae": 0.7542,
+      "rmse": 0.9675,
+      "r2": 0.9682
+    }
+  ],
+  "nasa_calibration": {
+    "source_csv": null,
+    "num_cycles_observed": 0,
+    "cycle_fade_scale": 1.0,
+    "thermal_accel_scale": 1.0
+  },
+  "trained_at_utc": "2026-12-13T14:35:15.405182+00:00"
+}
